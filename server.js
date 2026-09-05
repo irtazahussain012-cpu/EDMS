@@ -338,6 +338,23 @@ async function initializeDatabase() {
     )
   `);
 
+  // Login sessions live in the DB (not in-memory) because on serverless
+  // hosts like Vercel each request can be handled by a different, isolated
+  // instance of this process — an in-memory Map would "forget" every
+  // session as soon as a different instance served the next request.
+  await dbRun(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      session_id VARCHAR(64) PRIMARY KEY,
+      user_id INT NOT NULL,
+      username VARCHAR(255),
+      email VARCHAR(255),
+      role VARCHAR(50),
+      department VARCHAR(100),
+      auditor_departments TEXT,
+      expires_at DATETIME NOT NULL
+    )
+  `);
+
   // Setup system config
   const defaultConfig = {
     max_upload_size: '26214400', // 25MB
@@ -485,9 +502,6 @@ app.use(async (req, res, next) => {
 const SESSION_COOKIE = 'edmrs_sid';
 const SESSION_TTL_MS = 20 * 60 * 1000; // 20 minutes (FR-6.8)
 
-const sessions = new Map();       // sessionId -> session object
-const sessionTimers = new Map();  // sessionId -> timeout handle
-
 function parseCookies(req) {
   const header = req.headers.cookie;
   const out = {};
@@ -502,7 +516,7 @@ function parseCookies(req) {
   return out;
 }
 
-function createSession(res, user) {
+async function createSession(res, user) {
   const sessionId = crypto.randomUUID();
   const session = {
     id: user.id,
@@ -512,58 +526,70 @@ function createSession(res, user) {
     department: user.department,
     auditor_departments: user.auditor_departments
   };
-  sessions.set(sessionId, session);
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${sessionId}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}`);
-  resetSessionTimeout(sessionId);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+  await dbRun(
+    `INSERT INTO sessions (session_id, user_id, username, email, role, department, auditor_departments, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [sessionId, session.id, session.username, session.email, session.role, session.department,
+      session.auditor_departments ? JSON.stringify(session.auditor_departments) : null, expiresAt]
+  );
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${sessionId}; HttpOnly; Path=/; SameSite=Lax; Secure; Max-Age=${SESSION_TTL_MS / 1000}`);
   return session;
 }
 
-function destroySession(res, sessionId) {
-  if (sessionId && sessions.has(sessionId)) {
-    const session = sessions.get(sessionId);
-    logAudit(session.username, 'LOGOUT', null, '127.0.0.1', 'Logged out successfully');
-    sessions.delete(sessionId);
+async function destroySession(res, sessionId) {
+  if (sessionId) {
+    const row = await dbGet('SELECT username FROM sessions WHERE session_id = ?', [sessionId]);
+    if (row) {
+      logAudit(row.username, 'LOGOUT', null, '127.0.0.1', 'Logged out successfully');
+      await dbRun('DELETE FROM sessions WHERE session_id = ?', [sessionId]);
+    }
   }
-  if (sessionTimers.has(sessionId)) {
-    clearTimeout(sessionTimers.get(sessionId));
-    sessionTimers.delete(sessionId);
-  }
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`);
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Secure; Max-Age=0`);
 }
 
-function resetSessionTimeout(sessionId) {
-  if (sessionTimers.has(sessionId)) clearTimeout(sessionTimers.get(sessionId));
-  const timer = setTimeout(() => {
-    const session = sessions.get(sessionId);
-    if (session) {
-      logAudit(session.username, 'SESSION_TIMEOUT', null, '127.0.0.1', 'User session terminated automatically due to 20 minutes of inactivity');
-    }
-    sessions.delete(sessionId);
-    sessionTimers.delete(sessionId);
-  }, SESSION_TTL_MS);
-  sessionTimers.set(sessionId, timer);
+async function getSession(sessionId) {
+  if (!sessionId) return null;
+  const row = await dbGet('SELECT * FROM sessions WHERE session_id = ?', [sessionId]);
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    logAudit(row.username, 'SESSION_TIMEOUT', null, '127.0.0.1', 'User session terminated automatically due to 20 minutes of inactivity');
+    await dbRun('DELETE FROM sessions WHERE session_id = ?', [sessionId]);
+    return null;
+  }
+  return {
+    id: row.user_id,
+    username: row.username,
+    email: row.email,
+    role: row.role,
+    department: row.department,
+    auditor_departments: row.auditor_departments ? JSON.parse(row.auditor_departments) : null
+  };
+}
+
+async function touchSession(sessionId) {
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+  await dbRun('UPDATE sessions SET expires_at = ? WHERE session_id = ?', [expiresAt, sessionId]);
 }
 
 app.use((req, res, next) => {
   const cookies = parseCookies(req);
   req.sessionId = cookies[SESSION_COOKIE] || null;
-  if (req.sessionId && sessions.has(req.sessionId)) {
-    resetSessionTimeout(req.sessionId);
-  }
   next();
 });
 
 // Middleware to require auth
 async function requireAuth(req, res, next) {
-  const session = req.sessionId ? sessions.get(req.sessionId) : null;
+  const session = await getSession(req.sessionId);
   if (!session) {
     return res.status(401).json({ error: 'Authentication required. Please log in.' });
   }
+  await touchSession(req.sessionId);
 
   // Check account lockout or status
   const user = await dbGet('SELECT status FROM users WHERE id = ?', [session.id]);
   if (!user || user.status === 'Suspended') {
-    destroySession(res, req.sessionId);
+    await destroySession(res, req.sessionId);
     return res.status(403).json({ error: 'Your account is suspended. Contact Administrator.' });
   }
 
@@ -574,7 +600,7 @@ async function requireAuth(req, res, next) {
       const now = new Date().toISOString().split('T')[0];
       if (now < dbAuditor.auditor_start || now > dbAuditor.auditor_end) {
         logAudit(session.username, 'ACCESS_DENIED_EXPIRED_AUDITOR', null, req.ip, 'Auditor time-window expired or not yet active');
-        destroySession(res, req.sessionId);
+        await destroySession(res, req.sessionId);
         return res.status(403).json({ error: 'Auditor access window has expired or is not active yet.' });
       }
     }
@@ -704,7 +730,7 @@ app.post('/api/auth/login', async (req, res) => {
 
   // Successful Login
   await dbRun('UPDATE users SET failed_attempts = 0, lockout_until = NULL WHERE id = ?', [user.id]);
-  const session = createSession(res, user);
+  const session = await createSession(res, user);
   logAudit(user.username, 'LOGIN_SUCCESS', null, ip, `Logged in successfully with role: ${user.role}`);
   res.json({ user: session });
 });
@@ -723,18 +749,18 @@ app.post('/api/auth/verify-mfa', async (req, res) => {
   }
 
   await dbRun('UPDATE users SET failed_attempts = 0, lockout_until = NULL WHERE id = ?', [user.id]);
-  const session = createSession(res, user);
+  const session = await createSession(res, user);
   logAudit(user.username, 'LOGIN_SUCCESS_MFA', null, ip, 'Admin authenticated via MFA');
   res.json({ user: session });
 });
 
 app.post('/api/auth/logout', async (req, res) => {
-  destroySession(res, req.sessionId);
+  await destroySession(res, req.sessionId);
   res.json({ success: true });
 });
 
 app.get('/api/auth/me', async (req, res) => {
-  const session = req.sessionId ? sessions.get(req.sessionId) : null;
+  const session = await getSession(req.sessionId);
   if (!session) return res.json({ user: null });
   res.json({ user: session });
 });
@@ -748,8 +774,8 @@ app.post('/api/auth/switch-role', async (req, res) => {
   const user = await dbGet('SELECT * FROM users WHERE role = ? LIMIT 1', [role]);
   if (!user) return res.status(404).json({ error: 'No seeded user found for that role' });
 
-  if (req.sessionId) destroySession(res, req.sessionId);
-  const session = createSession(res, user);
+  if (req.sessionId) await destroySession(res, req.sessionId);
+  const session = await createSession(res, user);
   logAudit(user.username, 'DEVELOPER_ROLE_SWITCH', null, req.ip, `Session switched to user ${user.username} with role ${role}`);
   res.json({ user: session });
 });
